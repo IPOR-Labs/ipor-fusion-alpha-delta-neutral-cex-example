@@ -1,0 +1,8 @@
+# Never in an image: the keys (README "Secrets") and local state. The
+# Dockerfile copies named files only; this is the second guard.
+.env
+.env.*
+.venv
+.git
+__pycache__
+tests

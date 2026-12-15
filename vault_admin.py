@@ -1,0 +1,1866 @@
+"""Operator commands for the mainnet vault: provision it, verify it, deposit,
+withdraw, wire NAV attestation onto it, and show where the strategy stands.
+
+    uv run python3 vault_admin.py provision [--name ...] [--symbol ...]
+    uv run python3 vault_admin.py verify --vault 0x... --price-manager 0x...
+    uv run python3 vault_admin.py deposit --vault 0x... --price-manager 0x... --usdc 87 \
+        [--allow-stale-nav]
+    uv run python3 vault_admin.py request-withdraw --vault 0x... --price-manager 0x... \
+        --withdraw-manager 0x... --shares 10
+    uv run python3 vault_admin.py release --vault 0x... --price-manager 0x... \
+        --withdraw-manager 0x... [--drop-released]
+    uv run python3 vault_admin.py redeem --vault 0x... --price-manager 0x... \
+        --withdraw-manager 0x... [--allow-stale-nav]
+    uv run python3 vault_admin.py wire-nav --vault 0x... --price-manager 0x... \
+        --proposer 0x... --confirmer 0x...
+    uv run python3 vault_admin.py big-blocks-off
+    uv run python3 vault_admin.py status [--since 2026-09-29T13:00] [--json]
+
+Mainnet only: every command refuses to run unless `PROVIDER_URL` is HyperEVM
+mainnet (see `refuse_unless_mainnet`). The fork is provisioned by the test
+fixture instead; pointed at a fork, this tool would still toggle the real key's
+big-block flag on Hyper Core, which has no fork.
+
+The key comes from `PRIVATE_KEY` only, never from argv, where it would land in
+shell history. It signs both the EVM transactions and the big-block toggle,
+which Core accepts only from the EVM address itself, not from an agent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from typing import Protocol, TypeVar
+
+from dotenv import load_dotenv
+from eth_account import Account
+from eth_typing import ChecksumAddress
+from eth_utils.abi import function_signature_to_4byte_selector
+from hyperliquid.exchange import Exchange
+from hyperliquid.info import Info
+from hyperliquid.utils.constants import MAINNET_API_URL
+from ipor_fusion import (
+    ERC20,
+    AccessManager,
+    BalanceProposal,
+    ExternalStateExecutor,
+    PlasmaVault,
+    Roles,
+    Shares,
+    Web3Context,
+    WithdrawManager,
+    WithdrawRequestInfo,
+)
+from ipor_fusion.core.fusion_factory import FusionInstance
+from ipor_fusion.types import Amount
+from web3 import Web3
+from web3.exceptions import TimeExhausted
+from web3.types import RPCEndpoint, Timestamp
+
+import hyperevm
+from alpha_bot import (
+    SPOT_SHARE,
+    SpotLegProtocol,
+    format_btc,
+    spot_leg_from_config,
+    target_ubtc,
+)
+from config import (
+    AppConfig,
+    ConfigError,
+    is_local_rpc,
+    load_config,
+    parse_address,
+    read_secret,
+    rpc_host,
+)
+from core_venue import FundingEntry
+from core_venue_hl import HTTP_TIMEOUT_S, CoreVenueHL
+from logging_config import units_to_str, usd_to_str
+from nav import (
+    CoreAccountReader,
+    CoreAccountValue,
+    NavNotWiredError,
+    NavReads,
+    VaultNavReads,
+    describe_balances,
+    format_usdc,
+    latest_block_timestamp,
+    non_usdc_balances,
+    parse_portfolio,
+    usdc_str,
+)
+from perp_leg import PerpLeg
+from provisioning import (
+    ERC20_MARKET,
+    PriceSources,
+    VaultStack,
+    clone_vault,
+    configure_nav,
+    configure_vault,
+    create_nav_executor,
+    scrub_urls,
+    verify,
+)
+
+T = TypeVar("T")
+
+MAINNET_PRICE_SOURCES = PriceSources(
+    usdc=hyperevm.USDC_PRICE_FEED, ubtc=hyperevm.UBTC_PRICE_FEED
+)
+DEFAULT_NAME = "Delta-Neutral BTC Demo"
+DEFAULT_SYMBOL = "dnBTCd"
+# Optional, read by `status` alone.
+WITHDRAW_MANAGER_VAR = "WITHDRAW_MANAGER_ADDRESS"
+
+# Big blocks come about once a minute; the flag is expected well within two.
+BIG_BLOCK_TIMEOUT_S = 120.0
+# web3 stops waiting for a receipt after 120s, which a big-block transaction can
+# outlast while still in flight; this allows ~10 more big blocks for it to land.
+LANDING_TIMEOUT_S = 600.0
+POLL_S = 2.0
+CORE_TIMEOUT_S = 10.0
+# Older than this, a confirm is stale for pricing shares. Two proposer cycles
+# at 900 s (`NAV_PROPOSE_SECONDS` on the server) plus 5 min for the confirm to
+# land, so one missed proposal still passes.
+NAV_MAX_AGE_S = 35 * 60
+# Of the request's window, what a release must leave for the redeem after it:
+# a redeem lands a block or more later and must land within the window.
+REDEEM_MARGIN_S = 60
+# How far the payout may move between `redeem`'s prompt and its send: a confirm
+# in between reprices it, while the fee accrual between blocks moves it a few
+# units only.
+PAYOUT_TOLERANCE_BPS = 10
+BPS_IN_ONE = 10_000
+# What HyperEVM's own node answers to web3_clientVersion ("hyperliquid evm
+# Mainnet"); anvil answers "anvil/v...".
+HYPEREVM_CLIENT_PREFIX = "hyperliquid evm"
+
+
+def refuse_unless_mainnet(
+    provider_url: str, node_identity: Callable[[], tuple[int, str]]
+) -> None:
+    """Raise `ConfigError` unless `provider_url` is a HyperEVM mainnet node.
+
+    Three tells, cheapest first. The URL, before connecting, so a fork that is
+    not running is refused as a fork rather than failing to connect (see
+    `config.is_local_rpc` for its limits). Then the chain id and the client
+    version, from `node_identity`: our anvil fork keeps chain id 999, but
+    reports itself as anvil however it is reached, a Docker service name
+    included, which the URL cannot show."""
+    if is_local_rpc(provider_url):
+        raise ConfigError(
+            f"PROVIDER_URL is a local node (host {rpc_host(provider_url)}), "
+            f"presumably a fork: this tool acts on mainnet and toggles the key's "
+            f"flag on real Core"
+        )
+    chain_id, client = node_identity()
+    if chain_id != hyperevm.CHAIN_ID:
+        raise ConfigError(
+            f"PROVIDER_URL serves chain {chain_id}, not HyperEVM ({hyperevm.CHAIN_ID})"
+        )
+    if not client.startswith(HYPEREVM_CLIENT_PREFIX):
+        raise ConfigError(
+            f"PROVIDER_URL runs {client!r}, not HyperEVM's node "
+            f"({HYPEREVM_CLIENT_PREFIX!r}...): a fork served at chain id 999?"
+        )
+
+
+def big_blocks_flag(ctx: Web3Context, address: ChecksumAddress) -> bool:
+    """The address's big-block flag, from HyperEVM's own RPC method."""
+    response = ctx.web3.provider.make_request(
+        RPCEndpoint("eth_usingBigBlocks"), [address]
+    )
+    if "result" not in response:
+        raise RuntimeError(f"eth_usingBigBlocks failed: {response.get('error')}")
+    return bool(response["result"])
+
+
+def mined_nonce(ctx: Web3Context, address: ChecksumAddress) -> int:
+    """How many transactions from `address` have been mined.
+
+    Only the "latest" count: HyperEVM's RPC does not support the "pending"
+    tag, so whether a transaction is still in flight has to be inferred from
+    this number not moving."""
+    return ctx.web3.eth.get_transaction_count(address, "latest")
+
+
+def wait_until(
+    condition: Callable[[], bool], timeout_s: float, what: str, poll_s: float = POLL_S
+) -> None:
+    """Poll `condition` until it holds; `TimeoutError` naming `what` if it
+    does not within `timeout_s`."""
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{what}: not after {timeout_s:.0f}s")
+        time.sleep(poll_s)
+
+
+def request_big_blocks(exchange: Exchange, enable: bool) -> None:
+    """Sign the flag change on Core; `RuntimeError` if Core rejects it."""
+    response = exchange.use_big_blocks(enable)
+    if response.get("status") != "ok":
+        raise RuntimeError(f"use_big_blocks({enable}) rejected: {response}")
+
+
+def set_big_blocks(
+    exchange: Exchange,
+    enable: bool,
+    flag: Callable[[], bool],
+    *,
+    force: bool = False,
+    timeout_s: float = BIG_BLOCK_TIMEOUT_S,
+    poll_s: float = POLL_S,
+) -> None:
+    """Set the signer's big-block flag and wait until the EVM side reports it.
+
+    Reads the flag before signing anything on Core, so an RPC that cannot
+    report it (a fork has no `eth_usingBigBlocks`) fails before the real flag
+    changes rather than after, and a flag already set sends nothing -- unless
+    `force`, for a change Core may have accepted that the EVM does not show
+    yet. Waits rather than trusting the exchange's "ok": the next transaction
+    is routed by the flag the EVM sees, not by the one Core has accepted."""
+    if not force and flag() == enable:
+        return
+    request_big_blocks(exchange, enable)
+    wait_until(
+        lambda: flag() == enable, timeout_s, f"big-block flag set to {enable}", poll_s
+    )
+
+
+def with_big_blocks(
+    action: Callable[[], T],
+    exchange: Exchange,
+    flag: Callable[[], bool],
+    nonce: Callable[[], int],
+    *,
+    flag_timeout_s: float = BIG_BLOCK_TIMEOUT_S,
+    landing_timeout_s: float = LANDING_TIMEOUT_S,
+    poll_s: float = POLL_S,
+) -> T:
+    """`action`'s result, with the big-block flag on for it alone.
+
+    From the moment the switch-on is sent, the flag is switched off again
+    whatever happens, and without trusting the EVM's reading of it: a
+    switch-on that timed out, or whose answer was lost, can still land, and a
+    cleanup that believed "already off" would leave it on. A redundant
+    switch-off costs nothing. Left on, every transaction from the key, the
+    bot's included, waits for a big block.
+
+    Two exceptions, both warnings rather than errors, since `action` has
+    already happened (a clone that cannot be undone):
+
+    - `action` gave up waiting for a receipt (`TimeExhausted`) and `nonce`
+      does not move within `landing_timeout_s`, or cannot be read: the flag
+      stays on. The transaction is still in flight, it fits only a big block,
+      and clearing the flag under it would strand it and every later nonce;
+    - clearing the flag fails. What follows works in big blocks too, only
+      slower."""
+    is_switch_off_needed = False
+    in_flight_from: int | None = None
+    try:
+        # Read before signing: an RPC without the flag fails here, unchanged.
+        already_on = flag()
+        # Before the request, not after: a request that raises may still have
+        # reached Core (a lost answer), and then only a switch-off undoes it.
+        is_switch_off_needed = True
+        if not already_on:
+            request_big_blocks(exchange, True)
+        wait_until(flag, flag_timeout_s, "big-block flag set to True", poll_s)
+        sent_from = nonce()
+        try:
+            return action()
+        except TimeExhausted:
+            in_flight_from = sent_from
+            raise
+    finally:
+        if is_switch_off_needed:
+            _clear_big_blocks(
+                exchange,
+                flag,
+                nonce,
+                in_flight_from,
+                flag_timeout_s=flag_timeout_s,
+                landing_timeout_s=landing_timeout_s,
+                poll_s=poll_s,
+            )
+
+
+def _clear_big_blocks(
+    exchange: Exchange,
+    flag: Callable[[], bool],
+    nonce: Callable[[], int],
+    in_flight_from: int | None,
+    *,
+    flag_timeout_s: float,
+    landing_timeout_s: float,
+    poll_s: float,
+) -> None:
+    """`with_big_blocks`'s cleanup: warns, never raises, so the action's own
+    outcome is what reaches the caller."""
+    if in_flight_from is not None:
+        try:
+            wait_until(
+                lambda: nonce() > in_flight_from,
+                landing_timeout_s,
+                "the in-flight transaction mined",
+                poll_s,
+            )
+        except Exception as exc:
+            _warn(
+                f"big-block flag left ON: a transaction from the key may still "
+                f"be in flight ({type(exc).__name__}: {scrub_urls(str(exc))}), "
+                f"and it fits only a big block. Run `vault_admin.py "
+                f"big-blocks-off` once it has landed, before starting the bot"
+            )
+            return
+    try:
+        set_big_blocks(
+            exchange, False, flag, force=True, timeout_s=flag_timeout_s, poll_s=poll_s
+        )
+    except Exception as exc:
+        _warn(
+            f"big-block flag not cleared ({type(exc).__name__}: "
+            f"{scrub_urls(str(exc))}); run `vault_admin.py big-blocks-off` "
+            f"before starting the bot"
+        )
+
+
+def parse_units(raw: str, flag: str, decimals: int) -> int:
+    """A positive amount given as `flag`, e.g. "87.5", scaled by
+    10**`decimals` to integer units."""
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ConfigError(f"{flag} must be a number; got {raw!r}") from exc
+    units = value.scaleb(decimals)
+    if not value.is_finite() or value <= 0 or units != units.to_integral_value():
+        raise ConfigError(
+            f"{flag} must be positive with at most {decimals} decimals; got {raw!r}"
+        )
+    return int(units)
+
+
+def parse_usdc(raw: str) -> Amount:
+    """A positive USDC amount, e.g. "87.5", in token units."""
+    return Amount(parse_units(raw, "--usdc", hyperevm.USDC_DECIMALS))
+
+
+def confirm(prompt: str) -> bool:
+    return input(f"{prompt} Type 'yes' to proceed: ").strip() == "yes"
+
+
+def report(problems: list[str]) -> int:
+    """Print `verify`'s findings and PASS or FAIL; the process exit code."""
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(f"FAIL: {len(problems)} problem(s)")
+        return 1
+    print("PASS")
+    return 0
+
+
+def cmd_provision(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Clone in a big block, configure, then verify; the exit code."""
+    signer = _signer(ctx)
+    if not confirm(
+        f"Clone '{args.name}' ({args.symbol}) on HyperEVM mainnet, owned by"
+        f" {signer}. Not resumable: a failed run leaves a vault behind."
+    ):
+        return 1
+    gas_used: dict[str, int] = {}
+
+    def clone() -> FusionInstance:
+        """Clone and print the new stack's addresses."""
+        instance = clone_vault(
+            ctx, name=args.name, symbol=args.symbol, gas_used=gas_used
+        )
+        # At once, before anything else can fail: the run is not resumable, so
+        # this is the only record of where the vault stack is.
+        print("cloned:")
+        for field in fields(instance):
+            print(f"  {field.name}: {getattr(instance, field.name)}")
+        return instance
+
+    instance = with_big_blocks(
+        clone,
+        _exchange(env),
+        lambda: big_blocks_flag(ctx, signer),
+        lambda: mined_nonce(ctx, signer),
+    )
+    configure_vault(ctx, instance, MAINNET_PRICE_SOURCES, gas_used=gas_used)
+    for label, gas in gas_used.items():
+        print(f"gas {label}: {gas}")
+    return report(
+        verify(ctx, VaultStack.from_instance(instance), MAINNET_PRICE_SOURCES)
+    )
+
+
+def cmd_verify(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    return report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES))
+
+
+def read_vault_nav(
+    ctx: Web3Context, vault: ChecksumAddress, master: ChecksumAddress
+) -> NavStatus | None:
+    """The vault's NAV attestation of `master`; `None` if it is not wired."""
+    nav_reads = nav_reads_if_wired(ctx, vault, master)
+    return None if nav_reads is None else read_nav(nav_reads)
+
+
+def refuse_unless_nav_fresh(nav: NavStatus | None, *, allow: bool) -> None:
+    """`ConfigError` unless the NAV was confirmed within `NAV_MAX_AGE_S` and
+    the vault caches the confirmed value, saying what to do; with `allow`, a
+    warning instead. A pending proposal does not count: only a confirm and
+    the refresh after it move `totalAssets`. Both checks run, so a warning
+    names every problem."""
+    problems: list[str] = []
+    age = None if nav is None else nav.confirmed_age_s
+    if nav is None or age is None or age > NAV_MAX_AGE_S:
+        stale = describe_nav(nav)
+        if age is not None:
+            # Exact: `format_age` floors, so 2101 s would read as 35m.
+            stale += f" ({age} s, limit {NAV_MAX_AGE_S} s)"
+        if nav is not None and nav.pending is not None:
+            # Proposed but not confirmed: the confirmer is down or refusing.
+            stale += f"; proposal {nav.pending.nonce} awaits the confirmer"
+        elif nav is not None:
+            stale += "; start the proposer and wait for the confirmer's `confirmed`"
+        problems.append(stale)
+    # Equal to the unit: the vault values the market at the USDC feed and
+    # converts back at it, the identity only while that feed is the hardcoded
+    # $1 `verify` checks for.
+    if nav is not None and nav.attested_usdc != nav.confirmed_usdc:
+        # Exact: any difference refuses, and `format_usdc` rounds to 4 places.
+        problems.append(
+            f"NAV confirmed {usdc_str(nav.confirmed_usdc)} USDC but the vault"
+            f" caches {usdc_str(nav.attested_usdc)} USDC; the confirmer's"
+            f" refresh is in flight or failed: retry in a minute"
+        )
+    if not problems:
+        return
+    problem = ". Also: ".join(problems)
+    if not allow:
+        raise ConfigError(f"{problem} (or pass --allow-stale-nav)")
+    _warn(f"{problem}; going on (--allow-stale-nav)")
+
+
+def describe_nav(nav: NavStatus | None) -> str:
+    """The NAV's age, for a `confirm(...)` prompt and `refuse_unless_nav_fresh`."""
+    if nav is None:
+        return "NAV not wired"
+    age = nav.confirmed_age_s
+    if age is None:
+        return "NAV never confirmed"
+    return f"NAV confirmed {format_age(age)} ago"
+
+
+def read_vault_drift(
+    ctx: Web3Context, config: AppConfig, vault: ChecksumAddress
+) -> Fraction:
+    """`read_cache_drift` over the bot's spot leg; `ConfigError` unless
+    `vault` is `PLASMA_VAULT_ADDRESS`, the vault that leg is built on."""
+    if config.plasma_vault != vault:
+        raise ConfigError(
+            f"{vault} is not PLASMA_VAULT_ADDRESS ({config.plasma_vault}),"
+            f" whose spot leg the cache drift is read from"
+        )
+    spot, totals = vault_reads(ctx, config)
+    return read_cache_drift(
+        spot,
+        totals,
+        usdc_decimals=config.spot.usdc_decimals,
+        ubtc_decimals=config.spot.ubtc_decimals,
+    )
+
+
+def vault_reads(
+    ctx: Web3Context, config: AppConfig
+) -> tuple[SpotLegProtocol, TotalsReads]:
+    """The configured vault's spot leg and its totals, as `status` and
+    `read_vault_drift` read them."""
+    vault = PlasmaVault(ctx, config.plasma_vault)
+    return spot_leg_from_config(ctx, config), VaultTotalsReads(vault)
+
+
+def cmd_deposit(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Verify the vault first: the approval goes to whatever `--vault` says,
+    and a mistyped address would get the allowance.
+
+    The shares are priced at the cached `totalAssets`, so the prompt is
+    `confirm_at_fresh_nav`'s."""
+    signer = _signer(ctx)
+    amount = parse_usdc(args.usdc)
+    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+        print(f"refusing to deposit into {args.vault}", file=sys.stderr)
+        return 1
+    usdc = ERC20(ctx, hyperevm.USDC)
+    held = usdc.balance_of(signer).call()
+    if held < amount:
+        raise ConfigError(f"{signer} holds {held} USDC units, less than {amount}")
+    usdc_amount = Decimal(int(amount)).scaleb(-hyperevm.USDC_DECIMALS)
+    if not confirm_at_fresh_nav(
+        ctx,
+        env,
+        args.vault,
+        f"Deposit {usdc_amount} USDC ({amount} units) from {signer} into {args.vault}",
+        allow_stale_nav=args.allow_stale_nav,
+    ):
+        return 1
+    vault = PlasmaVault(ctx, args.vault)
+    usdc.approve(args.vault, amount).send()
+    vault.deposit(amount, signer).send()
+    print(f"shares held by {signer}: {vault.balance_of(signer).call()}")
+    print(f"vault total assets: {vault.total_assets().call()} USDC units")
+    return 0
+
+
+def confirm_at_fresh_nav(
+    ctx: Web3Context,
+    env: Mapping[str, str],
+    vault: ChecksumAddress,
+    prompt: str,
+    *,
+    allow_stale_nav: bool,
+) -> bool:
+    """`confirm(prompt)` for a command priced at the vault's cached
+    `totalAssets`: a stale NAV is refused (`refuse_unless_nav_fresh`) before
+    the prompt and again after it, unless `allow_stale_nav`, and the prompt
+    ends with the NAV's age and the spot market's cache drift, which nothing
+    refuses. The drift is read through the bot's config, so `vault` must be
+    `PLASMA_VAULT_ADDRESS` and the bot's whole environment must be set,
+    `HL_AGENT_KEY` included."""
+    config = load_config(env)
+    drift = read_vault_drift(ctx, config, vault)
+    master = config.perp.address
+    nav = read_vault_nav(ctx, vault, master)
+    refuse_unless_nav_fresh(nav, allow=allow_stale_nav)
+    if not confirm(
+        f"{prompt} ({describe_nav(nav)}, cache drift {format_signed_usd(drift)})."
+    ):
+        return False
+    if not allow_stale_nav:
+        # Again: the prompt waits as long as the operator does.
+        refuse_unless_nav_fresh(read_vault_nav(ctx, vault, master), allow=False)
+    return True
+
+
+def withdraw_stack(
+    ctx: Web3Context, args: argparse.Namespace
+) -> tuple[PlasmaVault, WithdrawManager] | None:
+    """`--vault`, verified as `deposit` verifies it, and `--withdraw-manager`,
+    checked to be that vault's WithdrawManager (`withdraw_manager`); `None`
+    if `verify` fails."""
+    if report(verify(ctx, _read_stack(ctx, args), MAINNET_PRICE_SOURCES)):
+        print(f"refusing to withdraw from {args.vault}", file=sys.stderr)
+        return None
+    vault = PlasmaVault(ctx, args.vault)
+    return vault, withdraw_manager(ctx, vault, args.withdraw_manager)
+
+
+def cmd_request_withdraw(
+    args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]
+):
+    """Request `--shares` of the signer's shares for withdrawal. The request
+    replaces the signer's earlier one and restarts its window; refused while
+    that one is released and redeemable."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    decimals = vault.decimals().call()
+    shares = parse_units(args.shares, "--shares", decimals)
+    held = vault.balance_of(signer).call()
+    if held < shares:
+        raise ConfigError(
+            f"{signer} holds {units_to_str(held, decimals)} shares, fewer than"
+            f" {args.shares}"
+        )
+    current = read_withdrawal(VaultWithdrawReads(vault, manager), signer)
+    if current.can_redeem:
+        # Replaced, it could never be redeemed, and its release would make
+        # `release` refuse the new request.
+        raise ConfigError(
+            f"the current request ({units_to_str(current.request_shares, decimals)}"
+            f" shares) is released: redeem it first"
+        )
+    earlier = current.request_shares
+    replaces = (
+        f"; replaces the request for {units_to_str(earlier, decimals)} shares"
+        if earlier
+        else ""
+    )
+    if not confirm(
+        f"Request {args.shares} shares of {signer} for withdrawal from"
+        f" {args.vault}{replaces}."
+    ):
+        return 1
+    manager.request_shares(Shares(shares)).send()
+    request = manager.request_info(signer).call()
+    print(
+        f"requested: {units_to_str(request.shares, decimals)} shares, window ends"
+        f" {format_local_time(request.end_withdraw_window_timestamp)}"
+    )
+    return 0
+
+
+def release_time(
+    request: WithdrawRequestInfo,
+    *,
+    now: int,
+    last_release: int,
+    shares_to_release: int,
+    idle_usdc: int,
+    payout_usdc: int,
+    drop_released: bool = False,
+) -> int:
+    """The timestamp to release `request` at: `now - 1`, the latest
+    `releaseFunds` takes, since it must be in the past.
+
+    `ConfigError` where the release would revert or achieve nothing: no
+    request; under `REDEEM_MARGIN_S` of its window left; the request not
+    older than that timestamp (a request is redeemable only if made before
+    it); a later release already made; another request's shares released,
+    unless `drop_released`; idle USDC short of the payout.
+    The idle check holds only now: nothing reserves the USDC, and the bot
+    may deploy it before the redeem, which therefore follows at once."""
+    if request.shares == 0:
+        raise ConfigError("no withdrawal request to release; run request-withdraw")
+    left = request.end_withdraw_window_timestamp - now
+    if left < 0:
+        raise ConfigError(
+            f"the request's window ended {format_age(-left)} ago; request again"
+        )
+    if left < REDEEM_MARGIN_S:
+        raise ConfigError(
+            f"the request's window ends in {format_age(left)}, too soon to redeem"
+            f" after the release; request again"
+        )
+    release_at = now - 1
+    requested_at = request_time(request)
+    # A window longer than the window end puts it before 0, which the
+    # contract takes as "never requested".
+    if requested_at < 0:
+        raise ConfigError(
+            "the request predates a change of the withdraw window; request again"
+        )
+    if release_at <= requested_at:
+        raise ConfigError(
+            "the request is under 2 s old (it must predate now - 1); release"
+            " a block or two later"
+        )
+    if release_at < last_release:
+        raise ConfigError(
+            f"the last release is at {last_release}, after {release_at}; wait"
+        )
+    if not drop_released and releases_other_shares(
+        request, shares_to_release=shares_to_release, last_release=last_release
+    ):
+        raise ConfigError(
+            f"{shares_to_release} share units are released for another request,"
+            f" which releasing this one would drop (or pass --drop-released, if"
+            f" that request was abandoned)"
+        )
+    refuse_unless_idle_pays(idle_usdc, payout_usdc)
+    return release_at
+
+
+def refuse_if_request_changed(prompted_shares: int, shares: int) -> None:
+    """`release` and `redeem` read the request again after their prompt."""
+    if shares != prompted_shares:
+        raise ConfigError("the request changed while the prompt waited; run again")
+
+
+def request_time(request: WithdrawRequestInfo) -> int:
+    """When `request` was made, as the contract derives it: the window's end
+    minus the window as it is now (the request stores only the end)."""
+    return request.end_withdraw_window_timestamp - request.withdraw_window_in_seconds
+
+
+def releases_other_shares(
+    request: WithdrawRequestInfo, *, shares_to_release: int, last_release: int
+) -> bool:
+    """Whether released shares are someone else's, which `releaseFunds` would
+    replace. They are this request's own earlier release only if they match
+    it and that release came after it; another request of the same size
+    released before can't be told apart."""
+    own_release = (
+        shares_to_release == request.shares and request_time(request) < last_release
+    )
+    return shares_to_release != 0 and not own_release
+
+
+def refuse_unless_idle_pays(idle_usdc: int, payout_usdc: int) -> None:
+    """Without instant-withdrawal fuses, a redeem short of idle USDC reverts
+    in the transfer."""
+    if idle_usdc < payout_usdc:
+        raise ConfigError(
+            f"the vault holds {usdc_str(idle_usdc)} USDC idle, less than the"
+            f" {usdc_str(payout_usdc)} USDC the request pays"
+        )
+
+
+def cmd_release(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Release the signer's own request for redemption, as ALPHA.
+    `releaseFunds` sets the released shares rather than adding to them, so it
+    refuses while another request's shares are released, unless
+    `--drop-released` (for a release whose redeem never came). Checked before
+    the prompt and again after it, with the timestamp taken then."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    withdrawals = VaultWithdrawReads(vault, manager)
+    usdc = ERC20(ctx, hyperevm.USDC)
+
+    def read_releasable() -> tuple[WithdrawRequestInfo, int, int, int]:
+        """The signer's request, what it pays now, the timestamp to release it
+        at and the released shares it would drop, read afresh; `ConfigError`
+        from `release_time`."""
+        request = withdrawals.request(signer)
+        payout = withdrawals.assets_of(request.shares)
+        last_release = manager.get_last_release_funds_timestamp().call()
+        shares_to_release = withdrawals.shares_to_release()
+        release_at = release_time(
+            request,
+            now=latest_block_timestamp(ctx),
+            last_release=last_release,
+            shares_to_release=shares_to_release,
+            idle_usdc=usdc.balance_of(args.vault).call(),
+            payout_usdc=payout,
+            drop_released=args.drop_released,
+        )
+        dropped = releases_other_shares(
+            request, shares_to_release=shares_to_release, last_release=last_release
+        )
+        return request, payout, release_at, shares_to_release if dropped else 0
+
+    prompted, payout, _, dropped = read_releasable()
+    decimals = vault.decimals().call()
+    shares = units_to_str(prompted.shares, decimals)
+    drops = (
+        f"; drops {units_to_str(dropped, decimals)} shares released for another request"
+        if dropped
+        else ""
+    )
+    if not confirm(
+        f"Release {shares} shares of {signer} (worth {usdc_str(payout)} USDC now)"
+        f" for redemption from {args.vault}{drops}."
+    ):
+        return 1
+    # Again, as `redeem` does: the prompt waits as long as the operator does.
+    request, _, release_at, now_dropped = read_releasable()
+    refuse_if_request_changed(prompted.shares, request.shares)
+    if now_dropped != dropped:
+        raise ConfigError(
+            "the released shares it would drop changed while the prompt waited;"
+            " run again"
+        )
+    manager.release_funds(Timestamp(release_at), request.shares).send()
+    released = manager.get_shares_to_release().call()
+    print(f"released: {units_to_str(released, decimals)} shares")
+    return 0
+
+
+def refuse_unless_redeemable(
+    withdrawal: WithdrawalStatus, *, held_shares: int, idle_usdc: int
+) -> None:
+    """`ConfigError` unless the request is redeemable (`can_redeem`), the
+    signer still holds its shares (a request does not lock them), and the
+    vault's idle USDC pays it (`refuse_unless_idle_pays`)."""
+    if not withdrawal.has_request:
+        raise ConfigError("no withdrawal request to redeem; run request-withdraw")
+    if not withdrawal.can_redeem:
+        raise ConfigError(
+            "the request is not redeemable: run release (or its window has ended)"
+        )
+    if held_shares < withdrawal.request_shares:
+        raise ConfigError(
+            f"the signer holds {held_shares} share units, fewer than the"
+            f" {withdrawal.request_shares} requested; request again"
+        )
+    refuse_unless_idle_pays(idle_usdc, withdrawal.request_usdc)
+
+
+def cmd_redeem(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Redeem the signer's whole released request, to the signer.
+
+    Paid at the cached `totalAssets`, as `deposit` is priced, so the prompt
+    is `confirm_at_fresh_nav`'s; the request is read and checked again after
+    it."""
+    signer = _signer(ctx)
+    stack = withdraw_stack(ctx, args)
+    if stack is None:
+        return 1
+    vault, manager = stack
+    withdrawals = VaultWithdrawReads(vault, manager)
+    usdc = ERC20(ctx, hyperevm.USDC)
+
+    def read_redeemable() -> WithdrawalStatus:
+        """The signer's request, read afresh; `ConfigError` unless it can be
+        redeemed now."""
+        withdrawal = read_withdrawal(withdrawals, signer)
+        refuse_unless_redeemable(
+            withdrawal,
+            held_shares=vault.balance_of(signer).call(),
+            idle_usdc=usdc.balance_of(args.vault).call(),
+        )
+        return withdrawal
+
+    prompted = read_redeemable()
+    shares = units_to_str(prompted.request_shares, vault.decimals().call())
+    if not confirm_at_fresh_nav(
+        ctx,
+        env,
+        args.vault,
+        f"Redeem {shares} shares of {signer} from {args.vault} for"
+        f" {usdc_str(prompted.request_usdc)} USDC at today's price",
+        allow_stale_nav=args.allow_stale_nav,
+    ):
+        return 1
+    # Again: the window, the released shares and idle USDC (a tick may spend
+    # it) can all change while the prompt waits.
+    withdrawal = read_redeemable()
+    refuse_if_request_changed(prompted.request_shares, withdrawal.request_shares)
+    moved = abs(withdrawal.request_usdc - prompted.request_usdc)
+    if moved * BPS_IN_ONE > prompted.request_usdc * PAYOUT_TOLERANCE_BPS:
+        raise ConfigError(
+            f"the payout moved from {usdc_str(prompted.request_usdc)} to"
+            f" {usdc_str(withdrawal.request_usdc)} USDC while the prompt waited;"
+            f" run again"
+        )
+    usdc_ante = usdc.balance_of(signer).call()
+    vault.redeem_from_request(Shares(withdrawal.request_shares), signer, signer).send()
+    received = usdc.balance_of(signer).call() - usdc_ante
+    print(f"received: {usdc_str(received)} USDC")
+    return 0
+
+
+def cmd_wire_nav(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Wire NAV attestation onto a verified vault: the confirmer's refresh
+    role, the market's fuses, substrates and balance dependencies, then the
+    executor in a big block.
+    Prints the executor and the gas of every transaction; the exit code.
+
+    The custodians come as arguments, not keys: this runs as the alpha bot
+    signer and has no business reading theirs. The attested account is
+    `HL_MASTER_ADDRESS`. Stop the bot first: it signs with the same key, so
+    its transactions would race these for nonces and wait out the big-block
+    flag. Not idempotent; a run that fails part-way is finished by hand.
+
+    Nothing on-chain bounds the attested value: without a pause pre-hook the
+    market's guards are inert, so the two custodians agreeing is the only
+    control on what reaches `totalAssets`."""
+    signer = _signer(ctx)
+    master = parse_address(env, "HL_MASTER_ADDRESS")
+    if args.proposer == args.confirmer:
+        raise ConfigError("--proposer and --confirmer must be different addresses")
+    if signer in (args.proposer, args.confirmer):
+        raise ConfigError(f"the alpha bot signer {signer} must not be a custodian")
+    stack = _read_stack(ctx, args)
+    if report(verify(ctx, stack, MAINNET_PRICE_SOURCES)):
+        print(f"refusing to wire {args.vault}", file=sys.stderr)
+        return 1
+    # A rerun would re-grant the substrates while the executor keeps the set it
+    # cached at creation; before the executor exists, a rerun is harmless.
+    try:
+        executor = ExternalStateExecutor.for_vault(ctx, stack.plasma_vault)
+    except ValueError:
+        pass
+    else:
+        raise ConfigError(
+            f"{args.vault} already has a NAV executor ({executor.address});"
+            f" change its wiring by hand"
+        )
+    if not confirm(
+        f"Wire NAV attestation onto {args.vault}: attest {master}, proposer"
+        f" {args.proposer}, confirmer {args.confirmer}, signed by {signer}."
+        f" Not resumable."
+    ):
+        return 1
+    gas_used: dict[str, int] = {}
+    configure_nav(
+        ctx,
+        stack,
+        balance_account=master,
+        proposer=args.proposer,
+        confirmer=args.confirmer,
+        gas_used=gas_used,
+    )
+    with_big_blocks(
+        lambda: create_nav_executor(ctx, stack, gas_used=gas_used),
+        _exchange(env),
+        lambda: big_blocks_flag(ctx, signer),
+        lambda: mined_nonce(ctx, signer),
+    )
+    for label, gas in gas_used.items():
+        print(f"gas {label}: {gas}")
+    executor = ExternalStateExecutor.for_vault(ctx, stack.plasma_vault)
+    print(f"executor: {executor.address}")
+    return 0
+
+
+def cmd_big_blocks_off(
+    args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]
+):
+    """Clear the signer's big-block flag. Only once any big-block transaction
+    from the key has landed: cleared under one in flight, it is stranded."""
+    signer = _signer(ctx)
+    set_big_blocks(_exchange(env), False, lambda: big_blocks_flag(ctx, signer))
+    print(f"big blocks off for {signer}")
+    return 0
+
+
+def nav_reads_if_wired(
+    ctx: Web3Context, vault_address: ChecksumAddress, master: ChecksumAddress
+) -> NavReads | None:
+    """`None` if NAV attestation is not wired: a state to show, not an error."""
+    try:
+        return VaultNavReads(ctx, vault_address, master)
+    except NavNotWiredError:
+        return None
+
+
+@dataclass(frozen=True)
+class NavStatus:
+    """The NAV attestation of the Core account, as the vault holds it."""
+
+    attested_usdc: int
+    # the executor's; differs from `attested_usdc` while a confirm awaits the
+    # vault's refresh
+    confirmed_usdc: int
+    # block timestamps, seconds; `confirmed_at` is 0 if nothing was confirmed
+    confirmed_at: int
+    block_timestamp: int
+    # `None` between cycles: a confirm deletes the proposal
+    pending: BalanceProposal | None
+
+    @property
+    def confirmed_age_s(self) -> int | None:
+        """Against the latest block; `None` if nothing was confirmed. Clamped
+        at 0, since a lagging node can be behind the confirm."""
+        if self.confirmed_at == 0:
+            return None
+        return max(self.block_timestamp - self.confirmed_at, 0)
+
+
+@dataclass(frozen=True)
+class CoreStatus:
+    """The Core account as Core reports it now: E and P, and any balance that
+    blocks attesting them."""
+
+    account: CoreAccountValue
+    # what the custodians refuse to attest (`non_usdc_balances`); empty if the
+    # account holds only USDC
+    non_usdc: Mapping[str, Decimal]
+
+
+class TotalsReads(Protocol):
+    """What `status` reads of the vault's own accounting, without sending.
+    Declared here, like `nav.NavReads`, so tests use a plain fake;
+    `VaultTotalsReads` is the real one. Amounts in the vault's asset units,
+    the supply in share units."""
+
+    def total_assets(self) -> int: ...
+
+    def total_supply(self) -> int: ...
+
+    def share_decimals(self) -> int: ...
+
+    def share_price(self, share_decimals: int) -> int:
+        """One whole share's value (`convertToAssets`): what `redeem` pays
+        while no exit fee is set."""
+        ...
+
+    def spot_market_assets(self) -> int:
+        """The spot market's balance as the vault last cached it."""
+        ...
+
+
+class VaultTotalsReads:
+    """The real `TotalsReads`, over the SDK's `PlasmaVault`."""
+
+    def __init__(self, vault: PlasmaVault):
+        self._vault = vault
+
+    def total_assets(self) -> int:
+        return self._vault.total_assets().call()
+
+    def total_supply(self) -> int:
+        return self._vault.total_supply().call()
+
+    def share_decimals(self) -> int:
+        return self._vault.decimals().call()
+
+    def share_price(self, share_decimals: int) -> int:
+        # Rounds down: at most one unit below `totalAssets / totalSupply`.
+        whole_share = Shares(10**share_decimals)
+        return self._vault.convert_to_assets(whole_share).call()
+
+    def spot_market_assets(self) -> int:
+        return self._vault.total_assets_in_market(ERC20_MARKET).call()
+
+
+@dataclass(frozen=True)
+class VaultTotals:
+    """The vault's accounting as the vault holds it: market balances as last
+    cached, not valued now. Amounts in USDC units, the supply in share units."""
+
+    total_assets: int
+    total_supply: int
+    share_decimals: int
+    share_price: int
+    spot_market: int
+
+
+class WithdrawReads(Protocol):
+    """What `status`, `release` and `redeem` read of the WithdrawManager,
+    without sending; like `TotalsReads`, with `VaultWithdrawReads` the real
+    one. Only per-account reads: the SDK's event-based ones fail on
+    HyperEVM's 1000-block log cap."""
+
+    def request(self, account: ChecksumAddress) -> WithdrawRequestInfo: ...
+
+    def shares_to_release(self) -> int: ...
+
+    def assets_of(self, shares: int) -> int:
+        """What redeeming `shares` pays now (`convertToAssets`)."""
+        ...
+
+
+class VaultWithdrawReads:
+    """The real `WithdrawReads`, over the SDK's `WithdrawManager` and the
+    vault it serves."""
+
+    def __init__(self, vault: PlasmaVault, manager: WithdrawManager):
+        self._vault = vault
+        self._manager = manager
+
+    def request(self, account: ChecksumAddress) -> WithdrawRequestInfo:
+        return self._manager.request_info(account).call()
+
+    def shares_to_release(self) -> int:
+        return self._manager.get_shares_to_release().call()
+
+    def assets_of(self, shares: int) -> int:
+        return self._vault.convert_to_assets(Shares(shares)).call()
+
+
+RELEASE_FUNDS_SELECTOR = function_signature_to_4byte_selector(
+    "releaseFunds(uint256,uint256)"
+)
+
+
+def withdraw_manager(
+    ctx: Web3Context, vault: PlasmaVault, address: ChecksumAddress
+) -> WithdrawManager:
+    """The WithdrawManager at `address`, checked to be `vault`'s: the vault's
+    AccessManager must restrict `releaseFunds` on `address` to ALPHA.
+    `ConfigError` otherwise -- for any other contract, the AccessManager
+    answers role 0 (ADMIN); for another vault's WithdrawManager, too, since
+    that one is governed by another AccessManager.
+
+    Not proof: a manager the vault has replaced keeps its grant and passes,
+    and the vault's own manager fails if governance moves `releaseFunds` to
+    another role. The manager's `getPlasmaVaultAddress()` would check this
+    directly, but the SDK does not expose it."""
+    access = AccessManager(ctx, vault.get_access_manager_address().call())
+    role = access.get_target_function_role(address, RELEASE_FUNDS_SELECTOR).call()
+    if role != Roles.ALPHA_ROLE:
+        raise ConfigError(
+            f"releaseFunds on {address} is role {role} in {vault.address}'s"
+            f" AccessManager, expected ALPHA: not the vault's WithdrawManager,"
+            f" or its role was changed"
+        )
+    return WithdrawManager(ctx, address)
+
+
+def withdraw_reads_if_configured(
+    ctx: Web3Context, vault_address: ChecksumAddress, env: Mapping[str, str]
+) -> WithdrawReads | None:
+    """`None` without `WITHDRAW_MANAGER_ADDRESS`: a state to show, not an
+    error. The address is configuration because the SDK's way to read it from
+    the vault replays events, which fails on HyperEVM."""
+    if not env.get(WITHDRAW_MANAGER_VAR):
+        return None
+    address = parse_address(env, WITHDRAW_MANAGER_VAR)
+    vault = PlasmaVault(ctx, vault_address)
+    return VaultWithdrawReads(vault, withdraw_manager(ctx, vault, address))
+
+
+@dataclass(frozen=True)
+class WithdrawalStatus:
+    """The depositor's withdrawal request, and the shares released for
+    redemption. Shares in share units, assets in USDC units."""
+
+    # 0 if there is no request; a redeem decreases it by the shares redeemed
+    request_shares: int
+    # what redeeming the request pays now, at today's share price
+    request_usdc: int
+    # block timestamp, seconds
+    window_ends_at: int
+    # released, within its window, and covered by `shares_to_release`
+    can_redeem: bool
+    shares_to_release: int
+
+    @property
+    def has_request(self) -> bool:
+        return self.request_shares != 0
+
+
+@dataclass(frozen=True)
+class Status:
+    """Both legs as the tick reads them, plus what the tick derives from that,
+    the NAV attestation (`None` if it is not wired) and the depositor's
+    withdrawal.
+
+    Every value, the short's included, is taken at the vault's feed price
+    `usdc_per_ubtc`: that is the price the tick measures the delta at, and the
+    point is to show the numbers the bot sees."""
+
+    idle_usdc: Amount
+    held_ubtc: Amount
+    usdc_per_ubtc: Fraction
+    short_btc: Decimal
+    margin_usd: Decimal
+    # the hedge's funding payments on its coin, in time order
+    funding: tuple[FundingEntry, ...]
+    nav: NavStatus | None
+    # `None` exactly when `nav` is: without NAV there is nothing to compare it to
+    core: CoreStatus | None
+    totals: VaultTotals
+    # `None` if no WithdrawManager is configured
+    withdrawal: WithdrawalStatus | None
+    usdc_decimals: int
+    ubtc_decimals: int
+
+    @property
+    def held_btc(self) -> Fraction:
+        return Fraction(int(self.held_ubtc), 10**self.ubtc_decimals)
+
+    def usdc_to_usd(self, usdc_units: int) -> Fraction:
+        return Fraction(usdc_units, 10**self.usdc_decimals)
+
+    @property
+    def spot_usd(self) -> Fraction:
+        return self.held_btc * self.usdc_per_ubtc
+
+    @property
+    def short_usd(self) -> Fraction:
+        return Fraction(self.short_btc) * self.usdc_per_ubtc
+
+    @property
+    def spot_ahead_usd(self) -> Fraction:
+        """Signed as in `AlphaBot.tick`: positive is net long."""
+        return (self.held_btc - Fraction(self.short_btc)) * self.usdc_per_ubtc
+
+    @property
+    def cache_drift_usd(self) -> Fraction:
+        """The spot market's cached balance minus the spot leg's value now:
+        positive when `totalAssets` overstates it. The NAV market's live
+        counterpart is E, shown with the NAV."""
+        return cache_drift_usd(
+            self.totals.spot_market,
+            self.held_ubtc,
+            self.usdc_per_ubtc,
+            usdc_decimals=self.usdc_decimals,
+            ubtc_decimals=self.ubtc_decimals,
+        )
+
+    @property
+    def target_ubtc(self) -> Amount:
+        return target_ubtc(
+            self.idle_usdc,
+            self.held_ubtc,
+            self.usdc_per_ubtc,
+            SPOT_SHARE,
+            usdc_decimals=self.usdc_decimals,
+            ubtc_decimals=self.ubtc_decimals,
+        )
+
+
+def read_status(
+    spot: SpotLegProtocol,
+    perp: PerpLeg,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+    since_ms: int,
+    totals: TotalsReads,
+    nav: NavReads | None,
+    core: CoreAccountReader,
+    master: ChecksumAddress,
+    withdrawal: WithdrawReads | None,
+    depositor: ChecksumAddress,
+) -> Status:
+    """The reads of `AlphaBot.tick`'s steps 1-3, in its order, then the
+    vault's totals, the funding paid to the hedge from `since_ms` on, then the
+    NAV attestation and `master`'s Core account unless `nav` is `None`, then
+    `depositor`'s withdrawal unless `withdrawal` is `None`; nothing is sent.
+
+    The reads are not pinned to one block: a tick trading between the spot
+    leg's reads and the totals shows part of its trade as cache drift."""
+    margin_usd = perp.require_funded()
+    short_btc = perp.read_short_btc()
+    idle_usdc = spot.read_idle_usdc()
+    held_ubtc = spot.read_position_ubtc()
+    usdc_per_ubtc = spot.usdc_per_ubtc()
+    vault_totals = read_totals(totals)
+    funding = tuple(perp.funding_received(since_ms))
+    if nav is None:
+        nav_status = core_status = None
+    else:
+        nav_status = read_nav(nav)
+        core_status = read_core(core, master)
+    withdrawal_status = (
+        None if withdrawal is None else read_withdrawal(withdrawal, depositor)
+    )
+    return Status(
+        idle_usdc=idle_usdc,
+        held_ubtc=held_ubtc,
+        usdc_per_ubtc=usdc_per_ubtc,
+        short_btc=short_btc,
+        margin_usd=margin_usd,
+        funding=funding,
+        nav=nav_status,
+        core=core_status,
+        totals=vault_totals,
+        withdrawal=withdrawal_status,
+        usdc_decimals=usdc_decimals,
+        ubtc_decimals=ubtc_decimals,
+    )
+
+
+def read_totals(totals: TotalsReads) -> VaultTotals:
+    share_decimals = totals.share_decimals()
+    return VaultTotals(
+        total_assets=totals.total_assets(),
+        total_supply=totals.total_supply(),
+        share_decimals=share_decimals,
+        share_price=totals.share_price(share_decimals),
+        spot_market=totals.spot_market_assets(),
+    )
+
+
+def cache_drift_usd(
+    spot_market: int,
+    held_ubtc: int,
+    usdc_per_ubtc: Fraction,
+    *,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+) -> Fraction:
+    """The spot market's cached balance (USDC units) minus the spot leg's
+    value now: positive when `totalAssets` overstates it."""
+    held_btc = Fraction(held_ubtc, 10**ubtc_decimals)
+    return Fraction(spot_market, 10**usdc_decimals) - held_btc * usdc_per_ubtc
+
+
+def read_cache_drift(
+    spot: SpotLegProtocol,
+    totals: TotalsReads,
+    *,
+    usdc_decimals: int,
+    ubtc_decimals: int,
+) -> Fraction:
+    """`cache_drift_usd` read afresh, the spot leg first, as `read_status`
+    reads it."""
+    held_ubtc = spot.read_position_ubtc()
+    usdc_per_ubtc = spot.usdc_per_ubtc()
+    return cache_drift_usd(
+        totals.spot_market_assets(),
+        held_ubtc,
+        usdc_per_ubtc,
+        usdc_decimals=usdc_decimals,
+        ubtc_decimals=ubtc_decimals,
+    )
+
+
+def read_withdrawal(
+    withdrawal: WithdrawReads, depositor: ChecksumAddress
+) -> WithdrawalStatus:
+    """`canWithdraw` checks the request's window and release time only; a
+    redeem also takes its shares off `sharesToRelease` and reverts when that
+    is short, so both must hold for the request to be redeemable. A redeemed
+    request keeps its window with 0 shares: nothing to redeem."""
+    request = withdrawal.request(depositor)
+    shares_to_release = withdrawal.shares_to_release()
+    return WithdrawalStatus(
+        request_shares=request.shares,
+        request_usdc=withdrawal.assets_of(request.shares),
+        window_ends_at=request.end_withdraw_window_timestamp,
+        can_redeem=(
+            request.shares > 0
+            and request.can_withdraw
+            and shares_to_release >= request.shares
+        ),
+        shares_to_release=shares_to_release,
+    )
+
+
+def read_nav(nav: NavReads) -> NavStatus:
+    """Read in an order that keeps a NAV cycle landing mid-read from looking
+    fresher than it is. The pending proposal first: a confirm then shows as
+    the proposal or as the confirm, never as neither. The confirm's time
+    before both values: a later confirm shows as the older time or as a
+    value the vault has not cached yet, so `refuse_unless_nav_fresh` refuses it.
+    The confirmed value before the cached one: the refresh lands after the
+    confirm."""
+    pending = nav.pending()
+    confirmed_at = nav.last_updated()
+    confirmed_usdc = nav.confirmed()
+    return NavStatus(
+        attested_usdc=nav.attested(),
+        confirmed_usdc=confirmed_usdc,
+        confirmed_at=confirmed_at,
+        block_timestamp=nav.latest_block_timestamp(),
+        pending=pending,
+    )
+
+
+def read_core(core: CoreAccountReader, master: ChecksumAddress) -> CoreStatus:
+    """E and P as the custodians read them, but a non-USDC balance is shown
+    rather than raised: `status` is where a person finds out about it."""
+    return CoreStatus(
+        account=parse_portfolio(core.portfolio(master), master),
+        non_usdc=non_usdc_balances(core.spot_user_state(master), master),
+    )
+
+
+def format_usd(value: Fraction | Decimal, places: int = 2) -> str:
+    """Rounded as `usd_to_str` rounds the JSON, so the two never differ by a
+    cent."""
+    return f"${Fraction(value):,.{places}f}"
+
+
+def format_signed_usd(value: Fraction | Decimal, places: int = 2) -> str:
+    """`+$0.53`, `-$0.53`; signed by the exact value, so a drift below a cent
+    still shows its direction (`-$0.00`), and only 0 is unsigned."""
+    sign = "+" if value > 0 else "-" if value < 0 else ""
+    return f"{sign}{format_usd(abs(value), places)}"
+
+
+# The column `format_status`'s values start at.
+LABEL_WIDTH = 17
+
+
+def format_status(status: Status) -> str:
+    """For a person: one `name: value` line per field, in sections. A field
+    with nothing to show reads `none`, so the layout stays the same; an
+    unwired NAV is the one line `not wired`, an unconfigured WithdrawManager
+    `not configured`."""
+    return "\n\n".join(
+        [
+            format_vault(status),
+            format_spot(status),
+            format_hedge(status),
+            format_nav(status.nav, status.core),
+            format_withdrawal(status),
+        ]
+    )
+
+
+def format_section(title: str, lines: Sequence[str]) -> str:
+    return "\n".join([title, *(f"  {line}" for line in lines)])
+
+
+def format_field(label: str, value: str | None) -> str:
+    """`None` reads `none`; a label too long for the column still gets a space."""
+    return f"{label + ':':<{LABEL_WIDTH - 1}} {'none' if value is None else value}"
+
+
+def format_vault(status: Status) -> str:
+    totals = status.totals
+    supply = Decimal(totals.total_supply).scaleb(-totals.share_decimals)
+    return format_section(
+        "vault",
+        [
+            format_field("total assets", format_total_assets(status)),
+            format_field("cache drift", format_signed_usd(status.cache_drift_usd)),
+            format_field("supply", f"{supply:,.4f} shares"),
+            format_field(
+                "share price",
+                format_usd(status.usdc_to_usd(totals.share_price), places=4),
+            ),
+        ],
+    )
+
+
+def format_total_assets(status: Status) -> str:
+    """`totalAssets` as the vault sums it: idle USDC plus the markets' cached
+    balances -- the spot leg, and the Core account as attested. `totalAssets`
+    is gross of the accrued management fee, so the parts sum to it exactly;
+    any remainder (a market read mid-trade, a market not listed here) shows as
+    `other`, signed even below a cent. Each part is rounded on its own, so the
+    parts can miss the total by a cent."""
+    totals = status.totals
+    parts = [("idle", int(status.idle_usdc)), ("spot", totals.spot_market)]
+    if status.nav is not None:
+        parts.append(("Core", status.nav.attested_usdc))
+    other = status.usdc_to_usd(totals.total_assets - sum(units for _, units in parts))
+    terms = [f"{name} {format_usd(status.usdc_to_usd(units))}" for name, units in parts]
+    if other:
+        terms.append(f"other {format_signed_usd(other)}")
+    return f"{format_usd(status.usdc_to_usd(totals.total_assets))} ({', '.join(terms)})"
+
+
+def format_spot(status: Status) -> str:
+    held = units_to_str(int(status.held_ubtc), status.ubtc_decimals)
+    target = units_to_str(int(status.target_ubtc), status.ubtc_decimals)
+    return format_section(
+        "spot",
+        [
+            format_field("held", f"{held} UBTC ({format_usd(status.spot_usd)})"),
+            format_field("target", f"{target} UBTC"),
+            format_field("BTC", format_usd(status.usdc_per_ubtc)),
+        ],
+    )
+
+
+def format_hedge(status: Status) -> str:
+    short = f"{format_btc(status.short_btc)} BTC ({format_usd(status.short_usd)})"
+    return format_section(
+        "hedge",
+        [
+            format_field("short", short),
+            format_field("delta", format_delta(status.spot_ahead_usd)),
+            format_field("margin", format_usd(status.margin_usd)),
+            format_field("funding", format_funding(status.funding)),
+        ],
+    )
+
+
+def format_delta(spot_ahead_usd: Fraction) -> str:
+    """The size, and which leg is ahead; no direction when flat."""
+    text = format_usd(abs(spot_ahead_usd))
+    if spot_ahead_usd > 0:
+        return f"{text} spot ahead"
+    if spot_ahead_usd < 0:
+        return f"{text} hedge ahead"
+    return text
+
+
+def format_funding(funding: Sequence[FundingEntry]) -> str | None:
+    """The signed total, and since when, in local time; `None` if nothing was
+    paid.
+
+    Four decimals rather than `format_usd`'s two: an hourly payment on a small
+    hedge is a fraction of a cent, and `$0.00` would hide that it arrives."""
+    if not funding:
+        return None
+    total = sum((entry.usdc for entry in funding), Decimal(0))
+    count = f"{len(funding)} payment{'' if len(funding) == 1 else 's'}"
+    first = format_local_time(min(e.time_ms for e in funding) / 1000)
+    return f"{format_signed_usd(total, places=4)}, {count} since {first}"
+
+
+def format_nav(nav: NavStatus | None, core: CoreStatus | None) -> str:
+    """The attested value beside the Core account's equity now, when it was
+    last confirmed and the proposal awaiting confirmation, if any.
+
+    The age counts from the latest block, not the local clock: the confirm's
+    time is a block timestamp too."""
+    if nav is None or core is None:
+        return format_section("nav", ["not wired"])
+    age = nav.confirmed_age_s
+    if age is None:
+        confirmed = "never confirmed"
+    else:
+        confirmed = f"{format_local_time(nav.confirmed_at)} ({format_age(age)} ago)"
+    pending = None
+    if nav.pending is not None:
+        pending = (
+            f"{format_usdc(nav.pending.value)} (nonce {nav.pending.nonce}) "
+            f"proposed {format_local_time(nav.pending.proposed_at)}"
+        )
+    return format_section(
+        "nav",
+        [
+            format_field("attested", format_usdc(nav.attested_usdc)),
+            format_field("equity", format_equity(core.account)),
+            format_field("non-USDC", describe_balances(core.non_usdc) or None),
+            format_field("confirmed", confirmed),
+            format_field("pending", pending),
+        ],
+    )
+
+
+def format_equity(account: CoreAccountValue) -> str:
+    """E, and what it is made of: P and the net deposits D."""
+    return (
+        f"{format_usdc(account.equity_usdc)} "
+        f"(pnl {format_usdc(account.hedge_pnl_usdc)}, "
+        f"deposits {format_usdc(account.net_deposits_usdc)})"
+    )
+
+
+def format_withdrawal(status: Status) -> str:
+    """The depositor's request, and the shares released for redemption, which
+    a release sets for all requests at once."""
+    withdrawal = status.withdrawal
+    if withdrawal is None:
+        return format_section("withdrawal", ["not configured"])
+    decimals = status.totals.share_decimals
+    requested = window_ends = redeemable = None
+    if withdrawal.has_request:
+        usd = format_usd(status.usdc_to_usd(withdrawal.request_usdc))
+        requested = (
+            f"{units_to_str(withdrawal.request_shares, decimals)} shares ({usd})"
+        )
+        window_ends = format_local_time(withdrawal.window_ends_at)
+        redeemable = "yes" if withdrawal.can_redeem else "no"
+    released = units_to_str(withdrawal.shares_to_release, decimals)
+    return format_section(
+        "withdrawal",
+        [
+            format_field("requested", requested),
+            format_field("window ends", window_ends),
+            format_field("redeemable", redeemable),
+            format_field("released", f"{released} shares"),
+        ],
+    )
+
+
+def format_age(seconds: int) -> str:
+    """`45s`, `12m`, `1h05m`. Negative counts as 0: behind a load balancer, the
+    node answering for the latest block may lag the one that read the confirm."""
+    seconds = max(seconds, 0)
+    if seconds < 60:
+        return f"{seconds}s"
+    hours, minutes = divmod(seconds // 60, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def utc_time(seconds: int) -> str:
+    """Epoch seconds as RFC 3339 UTC, like the logs' `ts`."""
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def status_fields(status: Status) -> dict[str, object]:
+    """`status` as one flat JSON object, under the tick log's field names where
+    the tick has the value. Every key is always there: null when there is
+    nothing to report, and a sum of no funding payments is `"0"`."""
+    funding, totals = status.funding, status.totals
+    nav, core = status.nav, status.core
+    pending = None if nav is None else nav.pending
+    withdrawal = status.withdrawal
+    requested = (
+        withdrawal if withdrawal is not None and withdrawal.has_request else None
+    )
+    confirmed_age_s = None if nav is None else nav.confirmed_age_s
+    confirmed_at = (
+        None if nav is None or confirmed_age_s is None else utc_time(nav.confirmed_at)
+    )
+    return {
+        "idle_usdc": units_to_str(int(status.idle_usdc), status.usdc_decimals),
+        "total_assets_usdc": units_to_str(totals.total_assets, status.usdc_decimals),
+        "spot_market_usdc": units_to_str(totals.spot_market, status.usdc_decimals),
+        # Positive is `totalAssets` overstating the spot leg.
+        "cache_drift_usd": usd_to_str(status.cache_drift_usd),
+        "total_supply_shares": units_to_str(totals.total_supply, totals.share_decimals),
+        "share_price_usdc": units_to_str(totals.share_price, status.usdc_decimals),
+        "spot_ubtc": units_to_str(int(status.held_ubtc), status.ubtc_decimals),
+        "spot_usd": usd_to_str(status.spot_usd),
+        "perp_short_btc": format_btc(status.short_btc),
+        "perp_short_usd": usd_to_str(status.short_usd),
+        # Positive is spot ahead (net long), negative hedge ahead.
+        "spot_ahead_usd": usd_to_str(status.spot_ahead_usd),
+        "spot_target_ubtc": units_to_str(int(status.target_ubtc), status.ubtc_decimals),
+        "margin_usd": usd_to_str(status.margin_usd),
+        "btc_usd": usd_to_str(status.usdc_per_ubtc),
+        # Exact: an hourly payment on a small hedge is a fraction of a cent.
+        "funding_usdc": f"{sum((e.usdc for e in funding), Decimal(0)):f}",
+        "funding_payments": len(funding),
+        "funding_since": (
+            utc_time(min(e.time_ms for e in funding) // 1000) if funding else None
+        ),
+        "nav_wired": nav is not None,
+        "nav_attested_usdc": None if nav is None else usdc_str(nav.attested_usdc),
+        "nav_equity_usdc": None if core is None else usdc_str(core.account.equity_usdc),
+        "hedge_pnl_usdc": (
+            None if core is None else usdc_str(core.account.hedge_pnl_usdc)
+        ),
+        "nav_net_deposits_usdc": (
+            None if core is None else usdc_str(core.account.net_deposits_usdc)
+        ),
+        "core_non_usdc": (
+            describe_balances(core.non_usdc)
+            if core is not None and core.non_usdc
+            else None
+        ),
+        "nav_confirmed_at": confirmed_at,
+        "nav_confirmed_age_s": confirmed_age_s,
+        "nav_pending_usdc": None if pending is None else usdc_str(pending.value),
+        "nav_pending_nonce": None if pending is None else pending.nonce,
+        "nav_proposed_at": None if pending is None else utc_time(pending.proposed_at),
+        "withdraw_manager_configured": withdrawal is not None,
+        "withdraw_request_shares": (
+            None
+            if requested is None
+            else units_to_str(requested.request_shares, totals.share_decimals)
+        ),
+        "withdraw_request_usdc": (
+            None
+            if requested is None
+            else units_to_str(requested.request_usdc, status.usdc_decimals)
+        ),
+        "withdraw_window_ends_at": (
+            None if requested is None else utc_time(requested.window_ends_at)
+        ),
+        "withdraw_can_redeem": None if requested is None else requested.can_redeem,
+        "withdraw_shares_to_release": (
+            None
+            if withdrawal is None
+            else units_to_str(withdrawal.shares_to_release, totals.share_decimals)
+        ),
+    }
+
+
+def json_output(flag: bool | None) -> bool:
+    """Whether `status` prints JSON: `--json`/`--no-json` if given, else unless
+    stdout is a terminal, so `status | jq` gets JSON."""
+    return not sys.stdout.isatty() if flag is None else flag
+
+
+def format_local_time(seconds: float) -> str:
+    """Epoch seconds in the process's local time zone, to the minute."""
+    return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
+
+
+def cmd_status(args: argparse.Namespace, ctx: Web3Context, env: Mapping[str, str]):
+    """Print both legs of the vault the bot trades, from the bot's own config,
+    the NAV attestation of the Core account (`HL_MASTER_ADDRESS`), and the
+    signer's withdrawal if `WITHDRAW_MANAGER_ADDRESS` is set: the signer is
+    the depositor.
+
+    Read-only, so it is safe to run beside a live bot. Requires `HL_AGENT_KEY`
+    because `CoreVenueHL` is only built from an agent account; neither key
+    signs anything here.
+
+    Refuses a non-mainnet `HL_NETWORK`: `main` checks only the EVM side, and a
+    mainnet vault beside a testnet short prints a delta that looks right.
+
+    Text with one field per line, or one JSON object (`status_fields`), by
+    `json_output`."""
+    config = load_config(env)
+    if not config.core_network.is_mainnet:
+        raise ConfigError("HL_NETWORK is not mainnet: the vault is on mainnet")
+    venue = CoreVenueHL.from_account(
+        config.core_network,
+        Account.from_key(read_secret("HL_AGENT_KEY", env)),
+        account_address=config.perp.address,
+    )
+    spot, totals = vault_reads(ctx, config)
+    status = read_status(
+        spot,
+        PerpLeg(venue, config.perp),
+        usdc_decimals=config.spot.usdc_decimals,
+        ubtc_decimals=config.spot.ubtc_decimals,
+        since_ms=args.since,
+        totals=totals,
+        nav=nav_reads_if_wired(ctx, config.plasma_vault, config.perp.address),
+        # Read-only, as in `main.run_custodian`: the custodians' own read.
+        core=Info(config.core_network.api_url, skip_ws=True, timeout=HTTP_TIMEOUT_S),
+        master=config.perp.address,
+        withdrawal=withdraw_reads_if_configured(ctx, config.plasma_vault, env),
+        depositor=_signer(ctx),
+    )
+    as_json = json_output(args.json)
+    print(json.dumps(status_fields(status)) if as_json else format_status(status))
+    return 0
+
+
+def _read_stack(ctx: Web3Context, args: argparse.Namespace) -> VaultStack:
+    """The stack named by `--vault` and `--price-manager`; `ConfigError` if
+    the vault address does not answer as a PlasmaVault."""
+    try:
+        return VaultStack.read(ctx, args.vault, args.price_manager)
+    except Exception as exc:
+        raise ConfigError(
+            f"{args.vault} does not read as a PlasmaVault: "
+            f"{type(exc).__name__}: {scrub_urls(str(exc))}"
+        ) from exc
+
+
+def _warn(message: str) -> None:
+    print(f"WARNING: {message}", file=sys.stderr)
+
+
+def _signer(ctx: Web3Context) -> ChecksumAddress:
+    """The signer's address; `ConfigError` if there is no key."""
+    if ctx.signer is None:
+        raise ConfigError("PRIVATE_KEY is not set")
+    return ctx.signer
+
+
+def _exchange(env: Mapping[str, str]) -> Exchange:
+    """A mainnet Core client signing with the EVM key itself, not an agent."""
+    return Exchange(
+        Account.from_key(read_secret("PRIVATE_KEY", env)),
+        MAINNET_API_URL,
+        timeout=CORE_TIMEOUT_S,
+    )
+
+
+def parse_since(raw: str) -> int:
+    """argparse type for `--since`: an ISO date or date-time, local time
+    unless it carries an offset, as epoch milliseconds."""
+    try:
+        return round(datetime.fromisoformat(raw).timestamp() * 1000)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"not a date or date-time (e.g. 2026-09-29T13:00): {raw!r}"
+        ) from exc
+
+
+def _address(raw: str) -> ChecksumAddress:
+    """argparse type for an EVM address, checksummed.
+
+    Mixed case claims an EIP-55 checksum, so it must match: a mistyped digit in
+    a pasted address is caught here rather than granted on-chain."""
+    try:
+        address = Web3.to_checksum_address(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an EVM address: {raw!r}") from exc
+    digits = raw[2:] if raw[:2].lower() == "0x" else raw
+    mixed = digits != digits.lower() and digits != digits.upper()
+    if mixed and digits != address[2:]:
+        raise argparse.ArgumentTypeError(f"bad EIP-55 checksum: {raw!r}")
+    return address
+
+
+def _parser() -> argparse.ArgumentParser:
+    """One subcommand per `cmd_*`, each dispatched through `run`."""
+    parser = argparse.ArgumentParser(
+        description="Operator commands for the mainnet vault."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    provision = commands.add_parser("provision", help="clone and set up a vault")
+    provision.add_argument("--name", default=DEFAULT_NAME)
+    provision.add_argument("--symbol", default=DEFAULT_SYMBOL)
+    provision.set_defaults(run=cmd_provision)
+
+    check = commands.add_parser("verify", help="read a vault back and check it")
+    check.add_argument("--vault", type=_address, required=True)
+    check.add_argument("--price-manager", type=_address, required=True)
+    check.set_defaults(run=cmd_verify)
+
+    deposit = commands.add_parser("deposit", help="deposit the signer's USDC")
+    deposit.add_argument("--vault", type=_address, required=True)
+    deposit.add_argument("--price-manager", type=_address, required=True)
+    deposit.add_argument("--usdc", required=True, help="amount, e.g. 87.5")
+    deposit.add_argument(
+        "--allow-stale-nav",
+        action="store_true",
+        help="deposit even if NAV is not wired, not confirmed in the last"
+        f" {format_age(NAV_MAX_AGE_S)}, or confirmed but not cached by the vault",
+    )
+    deposit.set_defaults(run=cmd_deposit)
+
+    request = commands.add_parser(
+        "request-withdraw", help="request the signer's shares for withdrawal"
+    )
+    release = commands.add_parser(
+        "release", help="release the signer's request for redemption (ALPHA)"
+    )
+    redeem = commands.add_parser("redeem", help="redeem the signer's released request")
+    for command in (request, release, redeem):
+        command.add_argument("--vault", type=_address, required=True)
+        command.add_argument("--price-manager", type=_address, required=True)
+        command.add_argument("--withdraw-manager", type=_address, required=True)
+    request.add_argument("--shares", required=True, help="amount, e.g. 10.5")
+    release.add_argument(
+        "--drop-released",
+        action="store_true",
+        help="release even if another request's shares are released, dropping"
+        " them (for an abandoned release)",
+    )
+    redeem.add_argument(
+        "--allow-stale-nav",
+        action="store_true",
+        help="redeem even if NAV is not wired, not confirmed in the last"
+        f" {format_age(NAV_MAX_AGE_S)}, or confirmed but not cached by the vault",
+    )
+    request.set_defaults(run=cmd_request_withdraw)
+    release.set_defaults(run=cmd_release)
+    redeem.set_defaults(run=cmd_redeem)
+
+    wire_nav = commands.add_parser(
+        "wire-nav", help="wire NAV attestation of the Core hedge onto a vault"
+    )
+    wire_nav.add_argument("--vault", type=_address, required=True)
+    wire_nav.add_argument("--price-manager", type=_address, required=True)
+    wire_nav.add_argument("--proposer", type=_address, required=True)
+    wire_nav.add_argument("--confirmer", type=_address, required=True)
+    wire_nav.set_defaults(run=cmd_wire_nav)
+
+    off = commands.add_parser(
+        "big-blocks-off",
+        help="clear the signer's big-block flag, once the clone has landed",
+    )
+    off.set_defaults(run=cmd_big_blocks_off)
+
+    status = commands.add_parser(
+        "status", help="show both legs of the vault the bot trades; sends nothing"
+    )
+    status.add_argument(
+        "--since",
+        type=parse_since,
+        default=0,
+        help="count funding from this local time, e.g. 2026-09-29T13:00 "
+        "(default: the whole ledger)",
+    )
+    status.add_argument(
+        "--json",
+        action=argparse.BooleanOptionalAction,
+        help="one JSON object rather than a text line "
+        "(default: JSON unless stdout is a terminal)",
+    )
+    status.set_defaults(run=cmd_status)
+    return parser
+
+
+def main(argv: list[str], env: Mapping[str, str]) -> int:
+    """Parse, refuse anything but mainnet, run one command; the exit code:
+    0 done, 1 failed or declined, 2 refused."""
+    args = _parser().parse_args(argv)
+    try:
+        provider_url = env.get("PROVIDER_URL")
+        if not provider_url:
+            raise ConfigError("PROVIDER_URL is not set")
+        refuse_unless_mainnet(provider_url, lambda: _node_identity(provider_url))
+        ctx = Web3Context.from_url(
+            url=provider_url, private_key=read_secret("PRIVATE_KEY", env)
+        )
+        return args.run(args, ctx, env)
+    except ConfigError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        # Scrubbed: an RPC URL in a traceback may carry an API key.
+        print(scrub_urls(traceback.format_exc()), file=sys.stderr)
+        return 1
+
+
+def _node_identity(provider_url: str) -> tuple[int, str]:
+    """Chain id and `web3_clientVersion` of the node at `provider_url`."""
+    web3 = Web3(Web3.HTTPProvider(provider_url))
+    return web3.eth.chain_id, web3.client_version
+
+
+if __name__ == "__main__":
+    load_dotenv()
+    sys.exit(main(sys.argv[1:], os.environ))

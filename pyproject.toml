@@ -1,0 +1,68 @@
+[project]
+name = "ipor-fusion-alpha-delta-neutral-cex-example"
+version = "0.1.0"
+description = "IPOR Fusion alpha for the delta-neutral BTC basis strategy on HyperEVM + Hyper Core"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "eth-account>=0.13.7",
+    "eth-typing>=5.2.1",
+    "hyperliquid-python-sdk>=0.24.0",
+    "ipor-fusion>=3.7.0",
+    "python-dotenv>=1.1.0",
+    "schedule>=1.2.2",
+    "structlog>=26.1.0",
+    "web3>=7.16.0",
+]
+
+[project.urls]
+Repository = "https://github.com/IPOR-Labs/ipor-fusion-alpha-delta-neutral-cex-example"
+"Fusion SDK" = "https://github.com/IPOR-Labs/ipor-fusion.py"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.411",
+    "pytest>=8.3",
+    # Imported directly by the tests; it would otherwise resolve only as
+    # somebody else's transitive dependency, which breaks the day that
+    # dependency vendors or drops it.
+    "requests>=2.32",
+    "ruff>=0.15.21",
+    "testcontainers>=4.10",
+]
+
+[tool.uv]
+package = false
+# hyperliquid-python-sdk pins eth-utils<6, ipor-fusion pins >=6, so the two are
+# nominally unsatisfiable. The conflict is nominal only: the Hyperliquid SDK
+# imports `keccak` and `to_hex` and nothing else from eth-utils, both unchanged
+# across the 5->6 boundary. Needed while that pin stands.
+override-dependencies = ["eth-utils>=6.0.0,<7"]
+
+[tool.pytest.ini_options]
+markers = [
+    "fork: forks HyperEVM into a local anvil container (Docker + FORK_PROVIDER_URL); applied by tests/conftest.py",
+]
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Impersonation contexts and cheat RPCs only make sense against forked
+# nodes; in production code they'd be a fail-open hazard (whether a keyless
+# unsigned send moves funds would depend purely on node configuration).
+"tests".msg = "test-only code (impersonation, cheats); never import outside tests/"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["TID251"]
+
+[tool.pyright]
+include = ["."]
+exclude = [".venv"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+# Resolve imports against the uv-managed ./.venv so an editor-launched
+# pyright matches `uv run pyright` without per-developer interpreter config.
+venvPath = "."
+venv = ".venv"

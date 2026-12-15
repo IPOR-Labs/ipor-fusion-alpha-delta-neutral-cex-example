@@ -1,0 +1,246 @@
+import os
+from dataclasses import dataclass
+from fractions import Fraction
+
+import pytest
+from ipor_fusion import (
+    AccessManager,
+    ERC20,
+    PlasmaVault,
+    PriceOracleMiddlewareManager,
+)
+from ipor_fusion.core.context import Web3Context
+from ipor_fusion.core.fusion_factory import FusionInstance
+from ipor_fusion.types import Amount
+from web3.types import TxReceipt
+
+import hyperevm
+from dex import encode_path
+from provisioning import PriceSources, provision
+from spot_leg import OnChainCapOnlyGuard, SpotLeg, SpotLegConfig
+from tests import price_feed, univ3
+from tests.anvil import AnvilForkContainer
+from tests.constants import TEST_PRIVATE_KEY, TEST_WALLET, WHALE
+from tests.forked_context import ForkedWeb3Context
+
+FORK_URL_ENV = "FORK_PROVIDER_URL"
+
+# Some tests swap the whole deposit in one step; the pools must absorb that
+# within the vault's 1% slippage cap (hyperevm.SLIPPAGE_WAD) at the head block.
+DEPOSIT_USDC = Amount(20_000 * 10**hyperevm.USDC_DECIMALS)
+
+# The sandbox's own spot dust floor, kept small so the fork tests still
+# exercise real swaps; production uses config.SPOT_MIN_TRADE_USD, a constant
+# there rather than an env value, so that a floor sized against real route
+# fees cannot be mistyped into a deployment. Named for the sandbox because
+# three other constants in this repo are also a min_trade_usd.
+SANDBOX_MIN_TRADE_USD = 1.0
+
+SANDBOX_PRICE_SOURCES = PriceSources(
+    usdc=price_feed.USDC_FEED, ubtc=price_feed.UBTC_FEED
+)
+
+# HyperEVM block gas limits; a big block goes only to a sender with the
+# big-block flag set.
+SMALL_BLOCK_GAS_LIMIT = 3_000_000
+BIG_BLOCK_GAS_LIMIT = 30_000_000
+# A block admits a transaction by its gas limit, but the tests see gasUsed. 1.6
+# is an estimate of limit / gasUsed, not a bound: refunds (up to 1/5 of
+# execution gas) and the SDK's 1.25x padding give 1.5625, and the estimate's
+# overshoot on nested calls (63/64 rule) adds a few percent per call level.
+# Only the transaction's own limit is exact.
+_LIMIT_PER_GAS_USED = 1.6
+SMALL_BLOCK_GAS_CEILING = int(SMALL_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
+BIG_BLOCK_GAS_CEILING = int(BIG_BLOCK_GAS_LIMIT / _LIMIT_PER_GAS_USED)
+
+
+def assert_fits_small_block(gas_used: int | None) -> None:
+    """A sent batch (gas_used not None) must stay under the small-block ceiling."""
+    if gas_used is not None:
+        assert gas_used < SMALL_BLOCK_GAS_CEILING, (
+            f"batch used {gas_used} gas, too much to be sure its padded limit fits"
+            " a 3M small block"
+        )
+
+
+def gas_limit(ctx: Web3Context, receipt: TxReceipt) -> int:
+    """The gas limit the transaction was sent with; block inclusion is checked
+    against this, not against gasUsed."""
+    limit = ctx.web3.eth.get_transaction(receipt["transactionHash"]).get("gas")
+    if limit is None:
+        raise RuntimeError("node returned a transaction without a gas limit")
+    return int(limit)
+
+
+def latest_timestamp(ctx: Web3Context) -> int:
+    timestamp = ctx.web3.eth.get_block("latest").get("timestamp")
+    if timestamp is None:
+        raise RuntimeError("node returned a block without a timestamp")
+    return int(timestamp)
+
+
+def usdc_per_ubtc(ctx: Web3Context) -> Fraction:
+    """UBTC mid price, composed over the two-hop route the swap takes.
+
+    Denominated in USDC, matching the $1 USDC feed. Two hops because the
+    direct pools are thin: 2.19 UBTC in USDC/UBTC 0.3% and nothing at 0.05%,
+    against 32.3 UBTC in the routed WHYPE/UBTC pool (balances, 2026-08-19).
+    """
+    usdc_per_whype = univ3.spot_price(
+        ctx,
+        hyperevm.PROJECTX_FACTORY,
+        base=hyperevm.WHYPE,
+        quote=hyperevm.USDC,
+        fee=hyperevm.FEE_USDC_WHYPE,
+        base_decimals=hyperevm.WHYPE_DECIMALS,
+        quote_decimals=hyperevm.USDC_DECIMALS,
+    )
+    whype_per_ubtc = univ3.spot_price(
+        ctx,
+        hyperevm.PROJECTX_FACTORY,
+        base=hyperevm.UBTC,
+        quote=hyperevm.WHYPE,
+        fee=hyperevm.FEE_WHYPE_UBTC,
+        base_decimals=hyperevm.UBTC_DECIMALS,
+        quote_decimals=hyperevm.WHYPE_DECIMALS,
+    )
+    return usdc_per_whype * whype_per_ubtc
+
+
+@pytest.fixture(scope="session")
+def fork_url() -> str:
+    # Deliberately os.environ only, no .env: the fork source is the single
+    # environment-supplied test input, and it must fail loudly.
+    url = os.environ.get(FORK_URL_ENV)
+    if not url:
+        pytest.fail(
+            f"{FORK_URL_ENV} is not set; export the HyperEVM RPC URL to fork,"
+            f" e.g. {FORK_URL_ENV}=https://rpc.hyperliquid.xyz/evm"
+        )
+    return url
+
+
+@pytest.fixture(scope="session")
+def anvil(fork_url: str):
+    with AnvilForkContainer(fork_url) as container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def alpha_ctx(anvil: AnvilForkContainer) -> Web3Context:
+    """Signing context for the canonical test wallet (owner/atomist/alpha)."""
+    return Web3Context.from_url(url=anvil.http_url, private_key=TEST_PRIVATE_KEY)
+
+
+@dataclass(slots=True)
+class Sandbox:
+    instance: FusionInstance
+    vault: PlasmaVault
+    access_manager: AccessManager
+    price_manager: PriceOracleMiddlewareManager
+    usdc: ERC20
+    ubtc: ERC20
+    ubtc_feed_answer: int  # what the UBTC stub feed reports, in FEED_DECIMALS
+    provisioning_gas: dict[str, int]
+
+
+@pytest.fixture(scope="session")
+def sandbox(anvil: AnvilForkContainer, alpha_ctx: Web3Context) -> Sandbox:
+    """A vault cloned via the real FusionFactory and provisioned for the spot
+    leg by the same code as the mainnet vault, over stub price feeds."""
+    # Price feeds. USDC is pinned at $1 and UBTC derived from the pools the
+    # swap trades against — that pair makes USDC the unit of account, which is
+    # what the USDC-margined hedge measures in too. Installed before
+    # provisioning, which registers them.
+    ubtc_feed_answer = int(usdc_per_ubtc(alpha_ctx) * price_feed.USD_ONE)
+    now = latest_timestamp(alpha_ctx)
+    price_feed.install_fixed_feed(anvil, price_feed.USDC_FEED, price_feed.USD_ONE, now)
+    price_feed.install_fixed_feed(anvil, price_feed.UBTC_FEED, ubtc_feed_answer, now)
+
+    provisioned = provision(
+        alpha_ctx,
+        name="Delta-Neutral BTC Sandbox",
+        symbol="dnBTCs",
+        price_sources=SANDBOX_PRICE_SOURCES,
+    )
+    instance = provisioned.instance
+
+    return Sandbox(
+        instance=instance,
+        vault=PlasmaVault(alpha_ctx, instance.plasma_vault),
+        access_manager=AccessManager(alpha_ctx, instance.access_manager),
+        price_manager=PriceOracleMiddlewareManager(alpha_ctx, instance.price_manager),
+        usdc=ERC20(alpha_ctx, hyperevm.USDC),
+        ubtc=ERC20(alpha_ctx, hyperevm.UBTC),
+        ubtc_feed_answer=ubtc_feed_answer,
+        provisioning_gas=provisioned.gas_used,
+    )
+
+
+@pytest.fixture(scope="session")
+def funded_sandbox(anvil: AnvilForkContainer, sandbox: Sandbox) -> Sandbox:
+    """The sandbox with USDC deposited: whale -> test wallet -> vault."""
+    anvil.set_balance(WHALE, 10**19)  # gas for the impersonated whale
+    whale_ctx = ForkedWeb3Context.from_url(url=anvil.http_url, impersonate=WHALE)
+    ERC20(whale_ctx, hyperevm.USDC).transfer(TEST_WALLET, DEPOSIT_USDC).send()
+
+    sandbox.usdc.approve(sandbox.instance.plasma_vault, DEPOSIT_USDC).send()
+    sandbox.vault.deposit(DEPOSIT_USDC, TEST_WALLET).send()
+    return sandbox
+
+
+@pytest.fixture
+def spot_leg(alpha_ctx: Web3Context, funded_sandbox: Sandbox) -> SpotLeg:
+    """SpotLeg wired over the funded sandbox vault. Config sourced from
+    hyperevm.py, the same module config.py builds the production one from."""
+    config = SpotLegConfig(
+        usdc=hyperevm.USDC,
+        ubtc=hyperevm.UBTC,
+        usdc_decimals=hyperevm.USDC_DECIMALS,
+        ubtc_decimals=hyperevm.UBTC_DECIMALS,
+        swapper_fuse=hyperevm.SWAPPER_FUSE,
+        router=hyperevm.PROJECTX_ROUTER,
+        increase_path=encode_path(
+            [hyperevm.USDC, hyperevm.WHYPE, hyperevm.UBTC],
+            [hyperevm.FEE_USDC_WHYPE, hyperevm.FEE_WHYPE_UBTC],
+        ),
+        decrease_path=encode_path(
+            [hyperevm.UBTC, hyperevm.WHYPE, hyperevm.USDC],
+            [hyperevm.FEE_WHYPE_UBTC, hyperevm.FEE_USDC_WHYPE],
+        ),
+        min_trade_usd=SANDBOX_MIN_TRADE_USD,
+    )
+    return SpotLeg(
+        vault=funded_sandbox.vault,
+        ctx=alpha_ctx,
+        price_manager=funded_sandbox.price_manager,
+        guard=OnChainCapOnlyGuard(),
+        config=config,
+    )
+
+
+@pytest.fixture
+def restore_chain(anvil: AnvilForkContainer):
+    """Snapshot the chain, run the test, revert.
+
+    A mutating test that requests this leaves the session-scoped sandbox
+    untouched, so tests that rely on the pristine post-deposit state (e.g.
+    test_deposit's exact totalAssets check) stay correct regardless of
+    collection order. Request it alongside a session-scoped state fixture
+    (funded_sandbox): pytest instantiates higher-scoped fixtures before
+    function-scoped ones, so the snapshot is taken after that fixture's setup.
+    A function-scoped state fixture would not get that ordering guarantee."""
+    snapshot_id = anvil.snapshot()
+    yield
+    anvil.revert(snapshot_id)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark every test that forks HyperEVM -- one that requests `anvil`,
+    directly or through sandbox / spot_leg / restore_chain -- as `fork`, so an
+    environment without Docker runs the rest: `pytest -m "not fork"` is the
+    CI gate. Nothing is skipped by this: a plain `pytest` still fails loudly
+    without FORK_PROVIDER_URL, as `fork_url` intends."""
+    for item in items:
+        if "anvil" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.fork)
