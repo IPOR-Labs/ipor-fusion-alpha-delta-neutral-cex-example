@@ -1,10 +1,49 @@
-.env
-.env.*
-!.env.example
-.venv
-__pycache__
-# Editor backups, autosaves and locks (Emacs, Vim)
+### IntelliJ IDEA ###
+.idea/*
+!.idea/codeStyles
+*.iws
+*.iml
+*.ipr
+
+### VS Code ###
+.vscode/
+
+### Emacs, Vim (backups, autosaves, locks) ###
 *~
 \#*#
 .#*
 *.sw[op]
+
+### macOS ###
+.DS_Store
+
+### Python ###
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+### Unit test / coverage reports ###
+.coverage
+.coverage_data/
+coverage.xml
+htmlcov/
+
+### Claude Code ###
+.claude/settings.local.json
+
+### Confidential ###
+# Not `.env*`: that would also match the tracked .envrc.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+### Run output ###
+*.log
