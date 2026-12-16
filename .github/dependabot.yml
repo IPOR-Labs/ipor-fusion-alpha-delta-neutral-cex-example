@@ -1,0 +1,17 @@
+# The CI actions only. The bot's own dependencies (uv.lock, the Dockerfile
+# images) are left alone on purpose: this is a frozen prototype that gets no
+# dependency updates (README, "Status").
+# A release must be a week old before Dependabot proposes it, as in the other
+# IPOR repositories.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      # One PR for all action bumps.
+      github-actions:
+        patterns: ["*"]
